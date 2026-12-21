@@ -6,6 +6,7 @@ using System.Text.Json.Serialization.Metadata;
 namespace Soenneker.GitHub.Repositories.Discussions;
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
+[JsonSerializable(typeof(CreateDiscussionRequest))]
 [JsonSerializable(typeof(System.Collections.Generic.List<Dtos.GitHubDiscussion>))]
 internal partial class AotJsonContext : JsonSerializerContext
 {

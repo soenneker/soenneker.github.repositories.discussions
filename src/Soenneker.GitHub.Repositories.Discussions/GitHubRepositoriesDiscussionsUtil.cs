@@ -1,9 +1,8 @@
 ﻿using System;
-using System.Text;
-using System.Text.Json.Nodes;
+using System.Text.Json;
+using System.Net.Http.Headers;
 using Soenneker.GitHub.Repositories.Discussions.Abstract;
 using System.Collections.Generic;
-using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Threading.Tasks;
@@ -37,19 +36,16 @@ public class GitHubRepositoriesDiscussionsUtil : IGitHubRepositoriesDiscussionsU
 
     public async ValueTask Add(string owner, string name, GitHubDiscussion discussion, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Adding discussion to repo ({owner}/{repo}) ...", owner, name);
+        GitHubRepositoriesDiscussionsLog.Add(_logger, owner, name, null);
 
         var url = $"repos/{owner}/{name}/discussions";
 
         HttpClient client = await _gitHubHttpClient.Get(cancellationToken).NoSync();
 
         using var request = new HttpRequestMessage(HttpMethod.Post, url);
-        request.Content = new StringContent(new JsonObject
-        {
-            ["title"] = discussion.Title,
-            ["body"] = discussion.Body,
-            ["category_id"] = discussion.Category.Id
-        }.ToJsonString(), Encoding.UTF8, "application/json");
+        var payload = new CreateDiscussionRequest(discussion.Title, discussion.Body, discussion.Category.Id);
+        request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(payload, AotJsonContext.Default.CreateDiscussionRequest));
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
 
         (bool successful, HttpResponseMessage? response) = await client.TrySend(request, _logger, cancellationToken).NoSync();
         using (response)
@@ -67,22 +63,22 @@ public class GitHubRepositoriesDiscussionsUtil : IGitHubRepositoriesDiscussionsU
             }
         }
 
-        _logger.LogInformation("Discussion added successfully to repo ({owner}/{repo}).", owner, name);
+        GitHubRepositoriesDiscussionsLog.Added(_logger, owner, name, null);
     }
 
     public async ValueTask<List<GitHubDiscussion>> GetAllForOwner(string owner, string? state = null, DateTime? startAt = null, DateTime? endAt = null,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Getting all discussions for owner ({owner}) ...", owner);
+        GitHubRepositoriesDiscussionsLog.ListOwner(_logger, owner, null);
 
         List<MinimalRepository> allRepos = await _gitHubRepositoriesUtil.GetAllForOwner(owner, startAt, endAt, cancellationToken).NoSync();
 
-        IEnumerable<MinimalRepository> hasDiscussionsFilter = allRepos.Where(c => c.HasDiscussions.GetValueOrDefault());
-
-        var allDiscussions = new List<GitHubDiscussion>();
-
-        foreach (MinimalRepository repo in hasDiscussionsFilter)
+        List<GitHubDiscussion>? allDiscussions = null;
+        foreach (MinimalRepository repo in allRepos)
         {
+            if (!repo.HasDiscussions.GetValueOrDefault())
+                continue;
+
             if (repo.Name is not { Length: > 0 } repoName)
                 continue;
 
@@ -90,64 +86,65 @@ public class GitHubRepositoriesDiscussionsUtil : IGitHubRepositoriesDiscussionsU
 
             if (discussions.Count is not 0)
             {
-                allDiscussions.AddRange(discussions);
+                if (allDiscussions is null) allDiscussions = discussions;
+                else allDiscussions.AddRange(discussions);
             }
 
             await RandomUtil.Delay(50, 200, null, cancellationToken).NoSync();
         }
 
-        return allDiscussions;
+        return allDiscussions ?? [];
     }
 
-    public async ValueTask<List<GitHubDiscussion>> GetAll(string owner, string name, string? state = null, bool log = true,
-        CancellationToken cancellationToken = default)
+    public ValueTask<List<GitHubDiscussion>> GetAll(string owner, string name, string? state = null, bool log = true,
+        CancellationToken cancellationToken = default) =>
+        GetAllCore(owner, name, state, log, null, cancellationToken);
+
+    private async ValueTask<List<GitHubDiscussion>> GetAllCore(string owner, string name, string? state, bool log, HttpClient? client, CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Getting all discussions for repo ({owner}/{repo}) ...", owner, name);
+        GitHubRepositoriesDiscussionsLog.List(_logger, owner, name, null);
 
-        var url = $"repos/{owner}/{name}/discussions?per_page=100";
-        var discussions = new List<GitHubDiscussion>();
+        const int perPage = 100;
+        bool filter = state.HasContent();
+        List<GitHubDiscussion>? discussions = null;
         var page = 1;
-        var hasMore = true;
 
-        HttpClient client = await _gitHubHttpClient.Get(cancellationToken).NoSync();
+        client ??= await _gitHubHttpClient.Get(cancellationToken).NoSync();
 
-        while (hasMore)
+        while (true)
         {
-            var pagedUrl = $"{url}&page={page}";
-            using var request = new HttpRequestMessage(HttpMethod.Get, pagedUrl);
+            var url = $"repos/{owner}/{name}/discussions?per_page={perPage}&page={page}";
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            (List<GitHubDiscussion>? items, bool hasNext) = await ReadPage(client, request, cancellationToken).NoSync();
+            if (items is not { Count: > 0 })
+                break;
 
-            List<GitHubDiscussion>? pageDiscussions = await ReadPage(client, request, cancellationToken).NoSync();
-
-            if (pageDiscussions is {Count: > 0})
+            int count = items.Count;
+            if (filter)
             {
-                if (state.HasContent())
-                {
-                    foreach (GitHubDiscussion discussion in pageDiscussions)
-                    {
-                        if (string.Equals(discussion.State, state, StringComparison.OrdinalIgnoreCase))
-                            discussions.Add(discussion);
-                    }
-                }
-                else
-                {
-                    discussions.AddRange(pageDiscussions);
-                }
-
-                page++;
+                foreach (GitHubDiscussion discussion in items)
+                    if (string.Equals(discussion.State, state, StringComparison.OrdinalIgnoreCase))
+                        (discussions ??= []).Add(discussion);
             }
+            else if (discussions is null)
+                discussions = items;
             else
-            {
-                hasMore = false;
-            }
+                discussions.AddRange(items);
+
+            if (count < perPage && !hasNext)
+                break;
+
+            page++;
         }
 
+        discussions ??= [];
         if (log)
-            _logger.LogInformation("Retrieved {Count} discussions from repo ({owner}/{repo}).", discussions.Count, owner, name);
+            GitHubRepositoriesDiscussionsLog.Listed(_logger, discussions.Count, owner, name, null);
 
         return discussions;
     }
 
-    private async ValueTask<List<GitHubDiscussion>?> ReadPage(HttpClient client, HttpRequestMessage request, CancellationToken cancellationToken)
+    private async ValueTask<(List<GitHubDiscussion>? Items, bool HasNext)> ReadPage(HttpClient client, HttpRequestMessage request, CancellationToken cancellationToken)
     {
         try
         {
@@ -155,45 +152,57 @@ public class GitHubRepositoriesDiscussionsUtil : IGitHubRepositoriesDiscussionsU
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogError("HTTP request ({uri}) returned status {statusCode}", request.RequestUri, response.StatusCode);
-                return null;
+                return default;
             }
-            return await response.Content.ReadFromJsonAsync(AotJsonContext.Get<List<GitHubDiscussion>>(), cancellationToken).NoSync();
+            List<GitHubDiscussion>? items = await response.Content.ReadFromJsonAsync(AotJsonContext.Get<List<GitHubDiscussion>>(), cancellationToken).NoSync();
+            if (response.Headers.NonValidated.TryGetValues("Link", out var links))
+            {
+                foreach (string link in links)
+                    if (link.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase))
+                        return (items, true);
+            }
+
+            return (items, false);
         }
         catch (OperationCanceledException)
         {
             _logger.LogWarning("HTTP request to {uri} was canceled.", request.RequestUri);
-            return null;
+            return default;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to read a discussion page from {uri}", request.RequestUri);
-            return null;
+            return default;
         }
     }
 
     public async ValueTask DeleteAll(string owner, string name, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Deleting all discussions from repo ({owner}/{repo}) ...", owner, name);
+        GitHubRepositoriesDiscussionsLog.DeleteAll(_logger, owner, name, null);
 
-        List<GitHubDiscussion> discussions = await GetAll(owner, name, null, true, cancellationToken).NoSync();
+        HttpClient client = await _gitHubHttpClient.Get(cancellationToken).NoSync();
+        List<GitHubDiscussion> discussions = await GetAllCore(owner, name, null, true, client, cancellationToken).NoSync();
 
         foreach (GitHubDiscussion discussion in discussions)
         {
-            await Delete(owner, name, discussion.Number, cancellationToken).NoSync();
+            await DeleteCore(client, owner, name, discussion.Number, cancellationToken).NoSync();
         }
 
-        _logger.LogInformation("All discussions deleted from repo ({owner}/{repo}).", owner, name);
+        GitHubRepositoriesDiscussionsLog.DeletedAll(_logger, owner, name, null);
     }
 
-    public async ValueTask Delete(string owner, string name, int discussionNumber, CancellationToken cancellationToken = default)
+    public ValueTask Delete(string owner, string name, int discussionNumber, CancellationToken cancellationToken = default) =>
+        DeleteCore(null, owner, name, discussionNumber, cancellationToken);
+
+    private async ValueTask DeleteCore(HttpClient? client, string owner, string name, int discussionNumber, CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Deleting discussion #{discussionNumber} from repo ({owner}/{repo}) ...", discussionNumber, owner, name);
+        GitHubRepositoriesDiscussionsLog.Delete(_logger, discussionNumber, owner, name, null);
 
         var url = $"repos/{owner}/{name}/discussions/{discussionNumber}";
 
         using var request = new HttpRequestMessage(HttpMethod.Delete, url);
 
-        HttpClient client = await _gitHubHttpClient.Get(cancellationToken).NoSync();
+        client ??= await _gitHubHttpClient.Get(cancellationToken).NoSync();
 
         using HttpResponseMessage response = await client.SendAsync(request, cancellationToken).NoSync();
 
@@ -205,6 +214,6 @@ public class GitHubRepositoriesDiscussionsUtil : IGitHubRepositoriesDiscussionsU
             response.EnsureSuccessStatusCode();
         }
 
-        _logger.LogInformation("Discussion #{discussionNumber} deleted successfully from repo ({owner}/{repo}).", discussionNumber, owner, name);
+        GitHubRepositoriesDiscussionsLog.Deleted(_logger, discussionNumber, owner, name, null);
     }
 }
